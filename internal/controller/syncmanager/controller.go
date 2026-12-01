@@ -32,6 +32,7 @@ import (
 	syncagentv1alpha1 "github.com/kcp-dev/api-syncagent/sdk/apis/syncagent/v1alpha1"
 
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	ctrlruntimeclient "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
@@ -183,7 +184,7 @@ func (r *Reconciler) ensureSyncController(ctx context.Context, log *zap.SugaredL
 	// a resource that doesn't exist yet. So before we can proceed, we need to make
 	// sure the synced resource is available (there is no good condition to
 	// check anywhere, so a deep service discovery is required).
-	resourceBound, err := r.checkResourceIsBoundEverywhere(ctx, log, pubRes)
+	relatedKcpGVKs, resourceBound, err := r.prepareKcpResourceWatches(ctx, pubRes)
 	if err != nil {
 		return reconcile.Result{}, fmt.Errorf("failed to probe for existence of resource in virtual workspace: %w", err)
 	}
@@ -209,6 +210,7 @@ func (r *Reconciler) ensureSyncController(ctx context.Context, log *zap.SugaredL
 		r.localManager,
 		r.dmcm.GetManager(),
 		pubRes,
+		relatedKcpGVKs,
 		r.discoveryClient,
 		r.stateNamespace,
 		r.agentName,
@@ -260,15 +262,39 @@ func (r *Reconciler) cleanupController(log *zap.SugaredLogger, pubRes *syncagent
 	return nil
 }
 
-func (r *Reconciler) checkResourceIsBoundEverywhere(ctx context.Context, log *zap.SugaredLogger, pubRes *syncagentv1alpha1.PublishedResource) (bool, error) {
+func (r *Reconciler) prepareKcpResourceWatches(ctx context.Context, pubRes *syncagentv1alpha1.PublishedResource) (map[schema.GroupVersionResource]schema.GroupVersionKind, bool, error) {
 	projectedGVK, err := projection.ProjectPublishedResourceGVK(ctx, r.discoveryClient, pubRes)
 	if err != nil {
-		return false, fmt.Errorf("failed to determine projected primary GVK: %w", err)
+		return nil, false, fmt.Errorf("failed to determine projected primary GVK: %w", err)
 	}
 
-	return r.resourceProber.HasGVK(ctx, projectedGVK)
+	if ready, err := r.resourceProber.HasGVK(ctx, projectedGVK); err != nil || !ready {
+		return nil, false, err
+	}
 
-	// TODO: If the syncagent ever watches related resources, it also needs to check their GVRs here.
+	relatedKcpGVKs := map[schema.GroupVersionResource]schema.GroupVersionKind{}
+	for _, relRes := range pubRes.Spec.Related {
+		watchKcp := relRes.Origin == syncagentv1alpha1.RelatedResourceOriginKcp ||
+			(relRes.SyncStatus && relRes.EffectiveSyncStatusOrigin() == syncagentv1alpha1.RelatedResourceOriginKcp)
+		if relRes.Watch == nil || !watchKcp {
+			continue
+		}
+
+		gvr := projection.RelatedResourceKcpGVR(&relRes)
+		if _, exists := relatedKcpGVKs[gvr]; exists {
+			continue
+		}
+		gvk, ready, err := r.resourceProber.ResolveGVK(ctx, gvr)
+		if err != nil {
+			return nil, false, fmt.Errorf("failed to resolve kcp-side related resource %v: %w", gvr, err)
+		}
+		if !ready {
+			return nil, false, nil
+		}
+		relatedKcpGVKs[gvr] = gvk
+	}
+
+	return relatedKcpGVKs, true, nil
 }
 
 func getPublishedResourceKey(pr *syncagentv1alpha1.PublishedResource) string {

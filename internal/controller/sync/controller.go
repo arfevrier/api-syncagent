@@ -82,6 +82,7 @@ func Create(
 	localManager manager.Manager,
 	remoteManager mcmanager.Manager,
 	pubRes *syncagentv1alpha1.PublishedResource,
+	relatedKcpGVKs map[schema.GroupVersionResource]schema.GroupVersionKind,
 	discoveryClient *discovery.Client,
 	stateNamespace string,
 	agentName string,
@@ -170,7 +171,7 @@ func Create(
 		return nil, fmt.Errorf("failed to setup local-side watch: %w", err)
 	}
 
-	if err := setupRelatedResourceWatches(c, localManager, pubRes, localDummy, remoteDummy, log); err != nil {
+	if err := setupRelatedResourceWatches(c, localManager, pubRes, relatedKcpGVKs, localDummy, remoteDummy, log); err != nil {
 		return nil, err
 	}
 
@@ -186,6 +187,7 @@ func setupRelatedResourceWatches(
 	c mccontroller.Controller,
 	localManager manager.Manager,
 	pubRes *syncagentv1alpha1.PublishedResource,
+	relatedKcpGVKs map[schema.GroupVersionResource]schema.GroupVersionKind,
 	localDummy, remoteDummy *unstructured.Unstructured,
 	log *zap.SugaredLogger,
 ) error {
@@ -203,23 +205,18 @@ func setupRelatedResourceWatches(
 		if watchKcp {
 			kcpGVR := projection.RelatedResourceKcpGVR(&relRes)
 			if !watchedKcpGVRs.Has(kcpGVR) {
+				gvk, exists := relatedKcpGVKs[kcpGVR]
+				if !exists {
+					return fmt.Errorf("missing resolved Kind for kcp-side related resource %v", kcpGVR)
+				}
 				enqueueForRelated, err := buildKcpRelatedHandler(relRes.Watch, kcpGVR, remoteDummy, log)
 				if err != nil {
 					return err
 				}
 
-				relatedSource := mcsource.TypedKind(&unstructured.Unstructured{}, enqueueForRelated).WithProjection(
-					func(cl cluster.Cluster, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-						gvk, err := cl.GetRESTMapper().KindFor(kcpGVR)
-						if err != nil {
-							return nil, fmt.Errorf("failed to determine Kind for kcp-side related resource %v: %w", kcpGVR, err)
-						}
-
-						projected := obj.DeepCopy()
-						projected.SetGroupVersionKind(gvk)
-						return projected, nil
-					},
-				)
+				relatedDummy := &unstructured.Unstructured{}
+				relatedDummy.SetGroupVersionKind(gvk)
+				relatedSource := mcsource.TypedKind(relatedDummy, enqueueForRelated)
 				if err := c.MultiClusterWatch(relatedSource); err != nil {
 					return fmt.Errorf("failed to setup watch for related resource %v on kcp side: %w", kcpGVR, err)
 				}

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -37,6 +38,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/rest"
 	toolscache "k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -90,10 +92,15 @@ func (i testInformer) AddEventHandlerWithOptions(toolscache.ResourceEventHandler
 
 func newDiscoveryServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	return newDiscoveryServerWithRelated(t, nil)
+}
+
+func newDiscoveryServerWithRelated(t *testing.T, relatedResources func() []metav1.APIResource) *httptest.Server {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var body string
-		switch r.URL.Path {
+		switch strings.TrimPrefix(r.URL.Path, "/clusters/*") {
 		case "/api":
 			body = `{"kind":"APIVersions","apiVersion":"v1","versions":[]}`
 		case "/apis":
@@ -101,6 +108,14 @@ func newDiscoveryServer(t *testing.T) *httptest.Server {
 		case "/apis/apis.kcp.io/v1alpha1":
 			body = `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"apis.kcp.io/v1alpha1","resources":[{"name":"apiexportendpointslices","kind":"APIExportEndpointSlice","namespaced":false,"verbs":["get","list","watch"]}]}`
 		case "/apis/repro.example/v1":
+			if relatedResources != nil {
+				resources := []metav1.APIResource{{Name: "widgets", Kind: "Widget", Namespaced: true, Verbs: metav1.Verbs{"get", "list", "watch"}}}
+				resources = append(resources, relatedResources()...)
+				if err := json.NewEncoder(w).Encode(metav1.APIResourceList{GroupVersion: "repro.example/v1", APIResources: resources}); err != nil {
+					t.Error(err)
+				}
+				return
+			}
 			body = `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"repro.example/v1","resources":[{"name":"widgets","kind":"Widget","namespaced":true,"verbs":["get","list","watch"]}]}`
 		case "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/widgets.repro.example":
 			body = `{"kind":"CustomResourceDefinition","apiVersion":"apiextensions.k8s.io/v1","metadata":{"name":"widgets.repro.example"},"spec":{"group":"repro.example","names":{"kind":"Widget","plural":"widgets"},"scope":"Namespaced","versions":[{"name":"v1","served":true,"storage":true}]}}`
@@ -129,7 +144,12 @@ func TestSyncControllerRecovery(t *testing.T) {
 	if err := kcpapisv1alpha1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	local := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&kcpapisv1alpha1.APIExportEndpointSlice{ObjectMeta: metav1.ObjectMeta{Name: "test"}}).Build()
+	local := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&kcpapisv1alpha1.APIExportEndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "test"},
+		Status: kcpapisv1alpha1.APIExportEndpointSliceStatus{
+			APIExportEndpoints: []kcpapisv1alpha1.APIExportEndpoint{{URL: server.URL}},
+		},
+	}).Build()
 	pr := &syncagentv1alpha1.PublishedResource{}
 	if err := json.Unmarshal([]byte(`{"metadata":{"name":"widgets","uid":"test-uid","resourceVersion":"1"},"spec":{"resource":{"apiGroup":"repro.example","kind":"Widget","versions":["v1"]}}}`), pr); err != nil {
 		t.Fatal(err)
@@ -206,6 +226,104 @@ func TestSyncControllerRecovery(t *testing.T) {
 	case <-r.syncControllers[getPublishedResourceKey(pr)].done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("replacement did not stop")
+	}
+}
+
+func TestPrepareKcpResourceWatches(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		origin       syncagentv1alpha1.RelatedResourceOrigin
+		statusOrigin syncagentv1alpha1.RelatedResourceOrigin
+		syncStatus   bool
+		watch        bool
+		watchKcp     bool
+	}{
+		{name: "kcp origin without watch", origin: syncagentv1alpha1.RelatedResourceOriginKcp},
+		{name: "existing kcp watch", origin: syncagentv1alpha1.RelatedResourceOriginKcp, watch: true, watchKcp: true},
+		{name: "service watch only", origin: syncagentv1alpha1.RelatedResourceOriginService, watch: true},
+		{name: "service status defaults to service", origin: syncagentv1alpha1.RelatedResourceOriginService, syncStatus: true, watch: true},
+		{name: "service origin with kcp status", origin: syncagentv1alpha1.RelatedResourceOriginService, statusOrigin: syncagentv1alpha1.RelatedResourceOriginKcp, syncStatus: true, watch: true, watchKcp: true},
+		{name: "kcp origin with service status", origin: syncagentv1alpha1.RelatedResourceOriginKcp, statusOrigin: syncagentv1alpha1.RelatedResourceOriginService, syncStatus: true, watch: true, watchKcp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var available atomic.Bool
+			server := newDiscoveryServerWithRelated(t, func() []metav1.APIResource {
+				if !available.Load() {
+					return nil
+				}
+				return []metav1.APIResource{{Name: "backups", Kind: "Backup", Namespaced: true}}
+			})
+			cfg := &rest.Config{Host: server.URL}
+			disc, err := discovery.NewClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			scheme := runtime.NewScheme()
+			if err := kcpapisv1alpha1.AddToScheme(scheme); err != nil {
+				t.Fatal(err)
+			}
+			endpointSlice := &kcpapisv1alpha1.APIExportEndpointSlice{
+				ObjectMeta: metav1.ObjectMeta{Name: "test"},
+				Status: kcpapisv1alpha1.APIExportEndpointSliceStatus{
+					APIExportEndpoints: []kcpapisv1alpha1.APIExportEndpoint{{URL: server.URL}},
+				},
+			}
+			client := fake.NewClientBuilder().WithScheme(scheme).WithObjects(endpointSlice).Build()
+			r := &Reconciler{
+				ctx:             t.Context(),
+				discoveryClient: disc,
+				resourceProber:  discovery.NewResourceProber(cfg, client, endpointSlice.Name),
+				syncControllers: map[string]*syncController{},
+			}
+			related := syncagentv1alpha1.RelatedResourceSpec{
+				Origin: tc.origin, Group: "repro.example", Version: "v1", Resource: "backups",
+				SyncStatus: tc.syncStatus, SyncStatusOrigin: tc.statusOrigin,
+			}
+			if tc.origin == syncagentv1alpha1.RelatedResourceOriginService {
+				related.Group = "service.example"
+				related.Resource = "snapshots"
+				related.Projection = &syncagentv1alpha1.RelatedResourceProjection{Group: "repro.example", Resource: "backups"}
+			}
+			if tc.watch {
+				related.Watch = &syncagentv1alpha1.RelatedResourceWatch{ByOwner: &syncagentv1alpha1.RelatedResourceWatchByOwner{}}
+			}
+			pr := &syncagentv1alpha1.PublishedResource{
+				ObjectMeta: metav1.ObjectMeta{Name: "widgets", UID: "test", ResourceVersion: "1"},
+				Spec: syncagentv1alpha1.PublishedResourceSpec{
+					Resource: syncagentv1alpha1.SourceResourceDescriptor{APIGroup: "repro.example", Kind: "Widget", Versions: []string{"v1"}},
+					Related:  []syncagentv1alpha1.RelatedResourceSpec{related},
+				},
+			}
+			if tc.watchKcp {
+				result, err := r.ensureSyncController(t.Context(), zap.NewNop().Sugar(), pr)
+				if err != nil || result.RequeueAfter != time.Second {
+					t.Fatalf("missing related resource: result = %v, error = %v", result, err)
+				}
+				if len(r.syncControllers) != 0 {
+					t.Fatal("created a controller before the related resource was available")
+				}
+			}
+
+			// The same PublishedResource must become ready once the related API appears.
+			if tc.watchKcp {
+				available.Store(true)
+			}
+			gvks, ready, err := r.prepareKcpResourceWatches(t.Context(), pr)
+			if err != nil || !ready {
+				t.Fatalf("prepare watches: ready = %v, error = %v", ready, err)
+			}
+			if !tc.watchKcp {
+				if len(gvks) != 0 {
+					t.Fatalf("resolved unwatched kcp resources: %v", gvks)
+				}
+				return
+			}
+			gvr := schema.GroupVersionResource{Group: "repro.example", Version: "v1", Resource: "backups"}
+			wantGVK := schema.GroupVersionKind{Group: gvr.Group, Version: gvr.Version, Kind: "Backup"}
+			if len(gvks) != 1 || gvks[gvr] != wantGVK {
+				t.Fatalf("resolved resources = %v, want %v: %v", gvks, gvr, wantGVK)
+			}
+		})
 	}
 }
 

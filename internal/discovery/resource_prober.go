@@ -44,48 +44,62 @@ func NewResourceProber(endpointSliceWorkspaceConfig *rest.Config, endpointSliceW
 }
 
 func (p *ResourceProber) HasGVR(ctx context.Context, gvr schema.GroupVersionResource) (bool, error) {
+	_, ready, err := p.ResolveGVK(ctx, gvr)
+	return ready, err
+}
+
+// ResolveGVK resolves a GVR through the virtual workspace discovery endpoints. It is ready only
+// when at least one endpoint exists and every endpoint serves the resource with the same Kind.
+func (p *ResourceProber) ResolveGVK(ctx context.Context, gvr schema.GroupVersionResource) (schema.GroupVersionKind, bool, error) {
 	return p.hasAPIThing(ctx, func(apiGroup, version, resource, _ string) bool {
 		return apiGroup == gvr.Group && version == gvr.Version && resource == gvr.Resource
 	})
 }
 
 func (p *ResourceProber) HasGVK(ctx context.Context, gvk schema.GroupVersionKind) (bool, error) {
-	return p.hasAPIThing(ctx, func(apiGroup, version, _, kind string) bool {
+	_, ready, err := p.hasAPIThing(ctx, func(apiGroup, version, _, kind string) bool {
 		return apiGroup == gvk.Group && version == gvk.Version && kind == gvk.Kind
 	})
+	return ready, err
 }
 
-func (p *ResourceProber) hasAPIThing(ctx context.Context, match matchFunc) (bool, error) {
+func (p *ResourceProber) hasAPIThing(ctx context.Context, match matchFunc) (schema.GroupVersionKind, bool, error) {
 	endpointSlice := &kcpapisv1alpha1.APIExportEndpointSlice{}
 	if err := p.client.Get(ctx, types.NamespacedName{Name: p.name}, endpointSlice); err != nil {
-		return false, fmt.Errorf("failed to get APIExportEndpointSlice: %w", err)
+		return schema.GroupVersionKind{}, false, fmt.Errorf("failed to get APIExportEndpointSlice: %w", err)
 	}
+
+	var resolved schema.GroupVersionKind
 
 	// connect to each of the endpoints and check if the resource is available there
 	for _, endpoint := range endpointSlice.Status.APIExportEndpoints {
-		has, err := p.hasAPIThingInEndpoint(endpoint.URL, match)
+		gvk, has, err := p.hasAPIThingInEndpoint(endpoint.URL, match)
 		if err != nil || !has {
-			return has, err
+			return schema.GroupVersionKind{}, false, err
 		}
+		if !resolved.Empty() && resolved != gvk {
+			return schema.GroupVersionKind{}, false, fmt.Errorf("inconsistent resource Kinds across virtual workspace endpoints: %v and %v", resolved, gvk)
+		}
+		resolved = gvk
 	}
 
-	return true, nil
+	return resolved, !resolved.Empty(), nil
 }
 
 type matchFunc func(apiGroup, version, resource, kind string) bool
 
-func (p *ResourceProber) hasAPIThingInEndpoint(endpoint string, match matchFunc) (bool, error) {
+func (p *ResourceProber) hasAPIThingInEndpoint(endpoint string, match matchFunc) (schema.GroupVersionKind, bool, error) {
 	endpointConfig := rest.CopyConfig(p.config)
 	endpointConfig.Host = endpoint + "/clusters/*"
 
 	discoveryClient, err := discovery.NewDiscoveryClientForConfig(endpointConfig)
 	if err != nil {
-		return false, fmt.Errorf("failed to create discovery client: %w", err)
+		return schema.GroupVersionKind{}, false, fmt.Errorf("failed to create discovery client: %w", err)
 	}
 
 	_, resourceLists, err := discoveryClient.ServerGroupsAndResources()
 	if err != nil {
-		return false, fmt.Errorf("failed to discover APIs: %w", err)
+		return schema.GroupVersionKind{}, false, fmt.Errorf("failed to discover APIs at %q: %w", endpoint, err)
 	}
 
 	for _, resList := range resourceLists {
@@ -93,16 +107,16 @@ func (p *ResourceProber) hasAPIThingInEndpoint(endpoint string, match matchFunc)
 		// parse and check GroupVersion of the entire list.
 		gv, err := schema.ParseGroupVersion(resList.GroupVersion)
 		if err != nil {
-			return false, fmt.Errorf("invalid API group version %q reported by Kubernetes: %w", resList.GroupVersion, err)
+			return schema.GroupVersionKind{}, false, fmt.Errorf("invalid API group version %q reported by Kubernetes: %w", resList.GroupVersion, err)
 		}
 
 		for _, res := range resList.APIResources {
 			// res.Version is empty for built-in resources
 			if match(gv.Group, gv.Version, res.Name, res.Kind) {
-				return true, nil
+				return gv.WithKind(res.Kind), true, nil
 			}
 		}
 	}
 
-	return false, nil
+	return schema.GroupVersionKind{}, false, nil
 }

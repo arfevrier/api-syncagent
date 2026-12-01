@@ -19,9 +19,12 @@ package discovery
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	kcpapisv1alpha1 "github.com/kcp-dev/sdk/apis/apis/v1alpha1"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
@@ -53,6 +56,55 @@ func (p *ResourceProber) HasGVK(ctx context.Context, gvk schema.GroupVersionKind
 	return p.hasAPIThing(ctx, func(apiGroup, version, _, kind string) bool {
 		return apiGroup == gvk.Group && version == gvk.Version && kind == gvk.Kind
 	})
+}
+
+// KindFor resolves a resource through wildcard discovery on every virtual workspace endpoint.
+// All endpoints must serve the resource and agree on its Kind before a shared watch can be created.
+func (p *ResourceProber) KindFor(ctx context.Context, gvr schema.GroupVersionResource) (schema.GroupVersionKind, error) {
+	endpointSlice := &kcpapisv1alpha1.APIExportEndpointSlice{}
+	if err := p.client.Get(ctx, types.NamespacedName{Name: p.name}, endpointSlice); err != nil {
+		return schema.GroupVersionKind{}, fmt.Errorf("failed to get APIExportEndpointSlice: %w", err)
+	}
+	if len(endpointSlice.Status.APIExportEndpoints) == 0 {
+		return schema.GroupVersionKind{}, fmt.Errorf("no virtual workspace endpoints available for resource %v", gvr)
+	}
+
+	apiPath := "/apis/" + gvr.GroupVersion().String()
+	if gvr.Group == "" {
+		apiPath = "/api/" + gvr.Version
+	}
+
+	var result schema.GroupVersionKind
+	for _, endpoint := range endpointSlice.Status.APIExportEndpoints {
+		endpointConfig := rest.CopyConfig(p.config)
+		endpointConfig.Host = strings.TrimSuffix(endpoint.URL, "/") + "/clusters/*"
+		discoveryClient, err := discovery.NewDiscoveryClientForConfig(endpointConfig)
+		if err != nil {
+			return schema.GroupVersionKind{}, fmt.Errorf("failed to create discovery client for endpoint %q: %w", endpoint.URL, err)
+		}
+
+		resources := &metav1.APIResourceList{}
+		if err := discoveryClient.RESTClient().Get().AbsPath(apiPath).Do(ctx).Into(resources); err != nil {
+			return schema.GroupVersionKind{}, fmt.Errorf("failed to discover resource %v at endpoint %q: %w", gvr, endpoint.URL, err)
+		}
+
+		var gvk schema.GroupVersionKind
+		for _, resource := range resources.APIResources {
+			if resource.Name == gvr.Resource && resource.Kind != "" {
+				gvk = gvr.GroupVersion().WithKind(resource.Kind)
+				break
+			}
+		}
+		if gvk.Empty() {
+			return schema.GroupVersionKind{}, fmt.Errorf("resource unavailable at endpoint %q: %w", endpoint.URL, &meta.NoResourceMatchError{PartialResource: gvr})
+		}
+		if !result.Empty() && result != gvk {
+			return schema.GroupVersionKind{}, fmt.Errorf("inconsistent Kinds for resource %v: %q and %q at endpoint %q", gvr, result.Kind, gvk.Kind, endpoint.URL)
+		}
+		result = gvk
+	}
+
+	return result, nil
 }
 
 func (p *ResourceProber) hasAPIThing(ctx context.Context, match matchFunc) (bool, error) {

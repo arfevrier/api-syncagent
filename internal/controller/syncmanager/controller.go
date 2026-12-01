@@ -179,13 +179,14 @@ func (r *Reconciler) ensureSyncController(ctx context.Context, log *zap.SugaredL
 	// create the sync controller;
 	// use the reconciler's log without any additional reconciling context
 	syncController, err := controllersync.Create(
-		// This can be the reconciling context, as it's only used to find the target CRD during setup;
+		// This can be the reconciling context, as it's only used for discovery during setup;
 		// this context *must not* be stored in the sync controller!
 		ctx,
 		r.localManager,
 		r.dmcm.GetManager(),
 		pubRes,
 		r.discoveryClient,
+		r.resourceProber,
 		r.stateNamespace,
 		r.agentName,
 		r.enableServerSideApply,
@@ -232,9 +233,8 @@ func (r *Reconciler) checkResourceIsBoundEverywhere(ctx context.Context, log *za
 		return false, fmt.Errorf("failed to determine projected primary GVK: %w", err)
 	}
 
+	// Watched kcp-side related resources are resolved separately during sync controller creation.
 	return r.resourceProber.HasGVK(ctx, projectedGVK)
-
-	// TODO: If the syncagent ever watches related resources, it also needs to check their GVRs here.
 }
 
 func getPublishedResourceKey(pr *syncagentv1alpha1.PublishedResource) string {

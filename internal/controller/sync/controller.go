@@ -83,6 +83,7 @@ func Create(
 	remoteManager mcmanager.Manager,
 	pubRes *syncagentv1alpha1.PublishedResource,
 	discoveryClient *discovery.Client,
+	resourceProber *discovery.ResourceProber,
 	stateNamespace string,
 	agentName string,
 	enableServerSideApply bool,
@@ -170,7 +171,7 @@ func Create(
 		return nil, fmt.Errorf("failed to setup local-side watch: %w", err)
 	}
 
-	if err := setupRelatedResourceWatches(c, localManager, pubRes, localDummy, remoteDummy, log); err != nil {
+	if err := setupRelatedResourceWatches(ctx, c, localManager, resourceProber, pubRes, localDummy, remoteDummy, log); err != nil {
 		return nil, err
 	}
 
@@ -183,8 +184,10 @@ func Create(
 // The origin side is always watched. When status is synchronized from the opposite side, that side
 // is watched as well so changes in either direction trigger primary reconciliation.
 func setupRelatedResourceWatches(
+	ctx context.Context,
 	c mccontroller.Controller,
 	localManager manager.Manager,
+	resourceProber *discovery.ResourceProber,
 	pubRes *syncagentv1alpha1.PublishedResource,
 	localDummy, remoteDummy *unstructured.Unstructured,
 	log *zap.SugaredLogger,
@@ -203,23 +206,21 @@ func setupRelatedResourceWatches(
 		if watchKcp {
 			kcpGVR := projection.RelatedResourceKcpGVR(&relRes)
 			if !watchedKcpGVRs.Has(kcpGVR) {
+				// Resolve before starting the controller so discovery failures are retried by
+				// the syncmanager instead of aborting workspace engagement.
+				gvk, err := resourceProber.KindFor(ctx, kcpGVR)
+				if err != nil {
+					return fmt.Errorf("failed to determine Kind for kcp-side related resource %v: %w", kcpGVR, err)
+				}
+				relatedDummy := &unstructured.Unstructured{}
+				relatedDummy.SetGroupVersionKind(gvk)
+
 				enqueueForRelated, err := buildKcpRelatedHandler(relRes.Watch, kcpGVR, remoteDummy, log)
 				if err != nil {
 					return err
 				}
 
-				relatedSource := mcsource.TypedKind(&unstructured.Unstructured{}, enqueueForRelated).WithProjection(
-					func(cl cluster.Cluster, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
-						gvk, err := cl.GetRESTMapper().KindFor(kcpGVR)
-						if err != nil {
-							return nil, fmt.Errorf("failed to determine Kind for kcp-side related resource %v: %w", kcpGVR, err)
-						}
-
-						projected := obj.DeepCopy()
-						projected.SetGroupVersionKind(gvk)
-						return projected, nil
-					},
-				)
+				relatedSource := mcsource.TypedKind(relatedDummy, enqueueForRelated)
 				if err := c.MultiClusterWatch(relatedSource); err != nil {
 					return fmt.Errorf("failed to setup watch for related resource %v on kcp side: %w", kcpGVR, err)
 				}
